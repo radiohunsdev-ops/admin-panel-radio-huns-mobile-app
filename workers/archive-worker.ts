@@ -423,11 +423,11 @@ function startFfmpeg(inputFormat: AudioFormat): {
     "-c:a",
     "libmp3lame",
     "-b:a",
-    "128k",
+    "32k",
     "-ar",
     "44100",
     "-ac",
-    "2",
+    "1",
     "-f",
     "mp3",
     "pipe:1",
@@ -644,7 +644,9 @@ async function finishRecording(job: ActiveJob, candidates: StreamCandidate[]) {
               scheduleId: job.scheduleId,
               inputFormat: inputFormat.ext,
               outputFormat: "mp3",
-              bitrate: "128k",
+              bitrate: "32k",
+              channels: 1,
+              sampleRate: 44100,
               binary: ffmpegPath,
             });
           }
@@ -912,7 +914,7 @@ async function main() {
     worker: WORKER_ID,
     pollIntervalMs: pollMs,
     capture: "node-streams + ffmpeg-static",
-    conversion: "AAC/MP3/Ogg input to MP3 output",
+    conversion: "AAC/MP3/Ogg input to MP3 32 kbps mono 44.1 kHz output",
     storage: "Backblaze B2 (streaming multipart upload)",
     bucket: B2_BUCKET_NAME,
     region: B2_REGION,
@@ -933,4 +935,3 @@ main().catch(async (error) => {
   b2.destroy();
   process.exit(1);
 });
-

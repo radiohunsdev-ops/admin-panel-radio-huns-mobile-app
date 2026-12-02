@@ -4,8 +4,10 @@ import mongoose from "mongoose";
 import { DateTime } from "luxon";
 import http, { type IncomingMessage } from "node:http";
 import https from "node:https";
-import { PassThrough } from "node:stream";
+import { PassThrough, type Writable } from "node:stream";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import ffmpegPath from "ffmpeg-static";
 
 import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
@@ -50,8 +52,9 @@ type ScheduleWindow = {
 };
 
 type AudioFormat = {
-  ext: string;
+  ext: "mp3" | "aac" | "ogg";
   contentType: string;
+  demuxer: "mp3" | "aac" | "ogg";
 };
 
 type ActiveJob = {
@@ -68,6 +71,12 @@ type ActiveJob = {
   bytes: number;
   connectedMs: number;
   done: Promise<void> | null;
+};
+
+type FfmpegExit = {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  spawnError?: string;
 };
 
 const {
@@ -102,19 +111,14 @@ if (
 }
 
 const pollMs = Math.max(5000, Number(POLL_INTERVAL_MS) || 15000);
-
-// Stored URLs are temporary. The archive API should create a fresh
-// playback URL using storageKey when an archive is requested.
 const SIGNED_URL_SECONDS = 7 * 24 * 60 * 60;
-
-// After a failed recording, wait this long before retrying the same window.
 const FAILURE_COOLDOWN_MS = 60_000;
-
-const CONNECT_IDLE_TIMEOUT_MS = 15_000; // no data for this long = dead stream
+const CONNECT_IDLE_TIMEOUT_MS = 15_000;
 const RECONNECT_DELAY_MS = 2_000;
 const MIN_RECORDING_BYTES = 16_000;
 const MAX_REDIRECTS = 5;
 const SHUTDOWN_WAIT_MS = 30_000;
+const FFMPEG_STDERR_MAX_CHARS = 8_000;
 
 const b2 = new S3Client({
   region: B2_REGION,
@@ -127,8 +131,6 @@ const b2 = new S3Client({
 });
 
 const activeJobs = new Map<string, ActiveJob>();
-
-// key -> timestamp (ms) until which this schedule window must not be retried
 const failureCooldowns = new Map<string, number>();
 
 let shuttingDown = false;
@@ -158,10 +160,7 @@ function scheduleDays(schedule: ScheduleDocument): string[] {
   return custom.length ? custom : [schedule.day];
 }
 
-/**
- * Find the active recording window in the schedule's own timezone.
- * Also checks yesterday's start date to support overnight shows.
- */
+/** Find the active recording window in the schedule's timezone. */
 function getScheduleWindow(
   schedule: ScheduleDocument,
   now: Date,
@@ -175,10 +174,7 @@ function getScheduleWindow(
   }
 
   const localNow = DateTime.fromJSDate(now, { zone: timezone });
-
-  if (!localNow.isValid) {
-    throw new Error(`Invalid timezone "${timezone}"`);
-  }
+  if (!localNow.isValid) throw new Error(`Invalid timezone "${timezone}"`);
 
   for (const localStartDate of [localNow, localNow.minus({ days: 1 })]) {
     if (!scheduleDays(schedule).includes(localStartDate.toFormat("cccc"))) {
@@ -186,13 +182,11 @@ function getScheduleWindow(
     }
 
     const date = localStartDate.toFormat("yyyy-MM-dd");
-
     const start = DateTime.fromFormat(
       `${date} ${schedule.startTime}`,
       "yyyy-MM-dd HH:mm",
       { zone: timezone },
     );
-
     let end = DateTime.fromFormat(
       `${date} ${schedule.endTime}`,
       "yyyy-MM-dd HH:mm",
@@ -200,16 +194,10 @@ function getScheduleWindow(
     );
 
     if (!start.isValid || !end.isValid) continue;
-
-    // An end time equal to or earlier than the start time means
-    // the show ends on the following day.
-    if (end <= start) {
-      end = end.plus({ days: 1 });
-    }
+    if (end <= start) end = end.plus({ days: 1 });
 
     const startDate = start.toJSDate();
     const endDate = end.toJSDate();
-
     if (now >= startDate && now < endDate) {
       return { start: startDate, end: endDate, timezone };
     }
@@ -228,13 +216,7 @@ function safeSlug(value: string): string {
   );
 }
 
-/**
- * Priority:
- * 1. Schedule.linkedStream
- * 2. Schedule.backupStream
- * 3. Active station's streamUrl
- * 4. Active station's backupStreamUrl
- */
+/** Priority: linked stream, schedule backup, active station, station backup. */
 async function getStreamCandidates(
   schedule: ScheduleDocument,
 ): Promise<StreamCandidate[]> {
@@ -262,48 +244,37 @@ async function getStreamCandidates(
 }
 
 /* -------------------------------------------------------------------------- */
-/*  Node.js stream capture (replaces FFmpeg)                                  */
+/* Audio input detection and FFmpeg conversion                                */
 /* -------------------------------------------------------------------------- */
 
-/**
- * Maps the server's Content-Type to a file format.
- * Streams are stored as-is (no transcoding), so only plain audio
- * streams (Icecast / Shoutcast style MP3, AAC, Ogg) are supported.
- */
+/** Detect the incoming stream format. Every new archive is encoded as MP3. */
 function detectFormat(contentType: string | undefined): AudioFormat {
   const type = (contentType ?? "").split(";")[0]!.trim().toLowerCase();
 
   if (type === "audio/mpeg" || type === "audio/mp3") {
-    return { ext: "mp3", contentType: "audio/mpeg" };
+    return { ext: "mp3", contentType: "audio/mpeg", demuxer: "mp3" };
   }
   if (type === "audio/aac" || type === "audio/aacp") {
-    return { ext: "aac", contentType: "audio/aac" };
+    return { ext: "aac", contentType: "audio/aac", demuxer: "aac" };
   }
   if (type === "audio/ogg" || type === "application/ogg") {
-    return { ext: "ogg", contentType: "audio/ogg" };
+    return { ext: "ogg", contentType: "audio/ogg", demuxer: "ogg" };
   }
 
   if (
-    type.includes("mpegurl") || // HLS playlists
+    type.includes("mpegurl") ||
     type.startsWith("text/") ||
     type === "application/json"
   ) {
     throw new Error(
-      `Unsupported stream type "${type}" (HLS/playlist/web page). ` +
-        `Use a direct audio stream URL.`,
+      `Unsupported stream type "${type}" (HLS/playlist/web page). Use a direct audio stream URL.`,
     );
   }
 
-  // Many radio servers send nothing useful. Assume MP3.
-  return { ext: "mp3", contentType: "audio/mpeg" };
+  // Some radio servers omit Content-Type. Preserve the existing MP3 fallback.
+  return { ext: "mp3", contentType: "audio/mpeg", demuxer: "mp3" };
 }
 
-/**
- * Opens a live HTTP audio stream. Uses node:http(s) instead of fetch because
- * Shoutcast v1 servers reply with "ICY 200 OK", which fetch rejects.
- * Follows redirects and asks for no inline ICY metadata, which would
- * otherwise corrupt the saved audio.
- */
 function openAudioStream(
   url: string,
   signal: AbortSignal,
@@ -324,7 +295,6 @@ function openAudioStream(
     }
 
     const client = parsed.protocol === "https:" ? https : http;
-
     const req = client.get(
       parsed,
       {
@@ -338,11 +308,9 @@ function openAudioStream(
       },
       (res) => {
         const status = res.statusCode ?? 0;
-
         if ([301, 302, 303, 307, 308].includes(status)) {
           res.resume();
           const location = res.headers.location;
-
           if (!location) {
             reject(new Error(`Redirect ${status} without Location header`));
             return;
@@ -351,7 +319,6 @@ function openAudioStream(
             reject(new Error("Too many redirects"));
             return;
           }
-
           openAudioStream(
             new URL(location, parsed).toString(),
             signal,
@@ -365,62 +332,133 @@ function openAudioStream(
           reject(new Error(`Stream responded with HTTP ${status}`));
           return;
         }
-
         resolve(res);
       },
     );
 
-    // Covers both connect time and mid-stream silence (socket idle timeout).
     req.setTimeout(CONNECT_IDLE_TIMEOUT_MS, () => {
       req.destroy(new Error("Stream connection timed out / went silent"));
     });
-
     req.once("error", reject);
   });
 }
 
 /**
- * Pipes a live response into the shared sink WITHOUT ending the sink, so a
- * reconnect (or backup stream) continues the same recording.
- * Honors backpressure. Resolves when the stream ends, drops, or is aborted.
+ * Feed one HTTP response into FFmpeg stdin without ending stdin when that
+ * response disconnects. This lets the same FFmpeg process survive reconnects.
  */
 function pumpInto(
   res: IncomingMessage,
-  sink: PassThrough,
+  input: Writable,
   job: ActiveJob,
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     const connectedAt = Date.now();
     let settled = false;
 
+    const cleanup = () => {
+      input.off("drain", onDrain);
+      input.off("error", onInputError);
+      res.off("data", onData);
+      res.off("end", onEnd);
+      res.off("close", onClose);
+      res.off("error", onResponseError);
+    };
+
     const finish = (error?: Error) => {
       if (settled) return;
       settled = true;
       job.connectedMs += Date.now() - connectedAt;
-      sink.off("drain", onDrain);
-
+      cleanup();
       if (error && !job.abort.signal.aborted) reject(error);
       else resolve();
     };
 
     const onDrain = () => res.resume();
-
-    res.on("data", (chunk: Buffer) => {
-      job.bytes += chunk.length;
-      if (!sink.write(chunk)) {
-        res.pause();
-        sink.once("drain", onDrain);
-      }
-    });
-
-    res.once("end", () => finish());
-    res.once("close", () => finish());
-    res.once("error", (error) => finish(error));
-    sink.once("error", (error) => {
+    const onInputError = (error: Error) => {
       res.destroy();
       finish(error);
+    };
+    const onData = (chunk: Buffer) => {
+      job.bytes += chunk.length;
+      if (!input.write(chunk)) {
+        res.pause();
+        input.once("drain", onDrain);
+      }
+    };
+    const onEnd = () => finish();
+    const onClose = () => finish();
+    const onResponseError = (error: Error) => finish(error);
+
+    input.once("error", onInputError);
+    res.on("data", onData);
+    res.once("end", onEnd);
+    res.once("close", onClose);
+    res.once("error", onResponseError);
+  });
+}
+
+function startFfmpeg(inputFormat: AudioFormat): {
+  process: ChildProcessWithoutNullStreams;
+  exited: Promise<FfmpegExit>;
+  getStderr: () => string;
+} {
+  if (!ffmpegPath) {
+    throw new Error(
+      "ffmpeg-static did not provide a binary for this platform. Check the Voroa build logs and production dependencies.",
+    );
+  }
+
+  const args = [
+    "-hide_banner",
+    "-loglevel",
+    "warning",
+    "-f",
+    inputFormat.demuxer,
+    "-i",
+    "pipe:0",
+    "-map",
+    "0:a:0",
+    "-vn",
+    "-c:a",
+    "libmp3lame",
+    "-b:a",
+    "128k",
+    "-ar",
+    "44100",
+    "-ac",
+    "2",
+    "-f",
+    "mp3",
+    "pipe:1",
+  ];
+
+  const child = spawn(ffmpegPath, args, { stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr = (stderr + chunk.toString()).slice(-FFMPEG_STDERR_MAX_CHARS);
+  });
+
+  const exited = new Promise<FfmpegExit>((resolve) => {
+    let settled = false;
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      resolve({ code: null, signal: null, spawnError: error.message });
+    });
+    child.once("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      resolve({ code, signal });
     });
   });
+
+  return {
+    process: child,
+    exited,
+    getStderr: () => stderr.trim(),
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -432,14 +470,12 @@ async function startRecording(
   candidates: StreamCandidate[],
 ) {
   const show = schedule.show;
-
   if (!show || !show._id) {
     log("WARN", "Skipping schedule: show is not populated", {
       scheduleId: String(schedule._id),
     });
     return;
   }
-
   if (candidates.length === 0) {
     log("WARN", "No usable stream URLs found", {
       scheduleId: String(schedule._id),
@@ -450,7 +486,6 @@ async function startRecording(
   const showId = String(show._id);
   const scheduleId = String(schedule._id);
   const key = `${scheduleId}:${window.start.toISOString()}`;
-
   if (activeJobs.has(key)) return;
 
   const cooldownUntil = failureCooldowns.get(key);
@@ -463,7 +498,6 @@ async function startRecording(
     schedule: schedule._id,
     broadcastDate: window.start,
   });
-
   if (existing) {
     log("INFO", "Archive already exists; skipping", {
       scheduleId,
@@ -475,7 +509,6 @@ async function startRecording(
   const remainingSeconds = Math.floor(
     (window.end.getTime() - now.getTime()) / 1000,
   );
-
   if (remainingSeconds < 15) {
     log("WARN", "Too little time remains to record", {
       scheduleId,
@@ -485,7 +518,6 @@ async function startRecording(
   }
 
   const title = String(show.showName || show.shortTitle || "Radio Huns Show");
-
   const job: ActiveJob = {
     key,
     scheduleId,
@@ -503,7 +535,6 @@ async function startRecording(
   };
 
   activeJobs.set(key, job);
-
   log("INFO", "Recording started", {
     worker: WORKER_ID,
     title,
@@ -519,14 +550,15 @@ async function startRecording(
 
 async function finishRecording(job: ActiveJob, candidates: StreamCandidate[]) {
   const sources = new Set<string>();
-
-  let format: AudioFormat | undefined;
+  let inputFormat: AudioFormat | undefined;
   let storageKey = "";
   let sink: PassThrough | undefined;
   let upload: Upload | undefined;
   let uploadDone: Promise<unknown> | undefined;
+  let ffmpeg: ChildProcessWithoutNullStreams | undefined;
+  let ffmpegExited: Promise<FfmpegExit> | undefined;
+  let ffmpegStderr = () => "";
 
-  // Stop capturing at the scheduled end time.
   const stopTimer = setTimeout(
     () => job.abort.abort(),
     Math.max(0, job.plannedEnd.getTime() - Date.now()),
@@ -553,50 +585,77 @@ async function finishRecording(job: ActiveJob, candidates: StreamCandidate[]) {
           const res = await openAudioStream(candidate.url, job.abort.signal);
           const detected = detectFormat(res.headers["content-type"]);
 
-          if (format && format.ext !== detected.ext) {
+          if (inputFormat && inputFormat.ext !== detected.ext) {
             res.destroy();
             throw new Error(
-              `Format mismatch: recording is ${format.ext}, ` +
+              `Format mismatch: recording input is ${inputFormat.ext}, ` +
                 `${candidate.source} is ${detected.ext}`,
             );
           }
 
-          // First successful connection decides the file format
-          // and starts the streaming upload to B2.
-          if (!format) {
-            format = detected;
-
+          if (!inputFormat) {
+            inputFormat = detected;
             storageKey =
               `archives/${job.showId}/${job.scheduleId}/` +
               `${job.broadcastStart.toISOString().slice(0, 10)}/` +
               `${safeSlug(job.title)}-` +
               `${job.broadcastStart.toISOString().replace(/[:.]/g, "-")}-` +
-              `${randomUUID()}.${format.ext}`;
+              `${randomUUID()}.mp3`;
 
             sink = new PassThrough({ highWaterMark: 1024 * 1024 });
-
             upload = new Upload({
               client: b2,
               params: {
                 Bucket: B2_BUCKET_NAME!,
                 Key: storageKey,
                 Body: sink,
-                ContentType: format.contentType,
+                ContentType: "audio/mpeg",
                 CacheControl: "private, no-store",
               },
               queueSize: 3,
               partSize: 5 * 1024 * 1024,
               leavePartsOnError: false,
             });
-
             uploadDone = upload.done();
-            // Avoid an unhandled rejection before we await it below.
             uploadDone.catch(() => undefined);
+
+            const transcoder = startFfmpeg(inputFormat);
+            ffmpeg = transcoder.process;
+            ffmpegExited = transcoder.exited;
+            ffmpegStderr = transcoder.getStderr;
+
+            ffmpeg.stdout.pipe(sink);
+            ffmpeg.stdout.once("error", (error) => sink?.destroy(error));
+            // Keep a listener attached even between HTTP reconnect attempts.
+            ffmpeg.stdin.on("error", (error) => {
+              log("ERROR", "FFmpeg stdin error", {
+                scheduleId: job.scheduleId,
+                error: errMsg(error),
+              });
+            });
+            ffmpeg.once("error", (error) => {
+              log("ERROR", "FFmpeg process error", {
+                scheduleId: job.scheduleId,
+                error: errMsg(error),
+              });
+            });
+
+            log("INFO", "FFmpeg transcoder started", {
+              scheduleId: job.scheduleId,
+              inputFormat: inputFormat.ext,
+              outputFormat: "mp3",
+              bitrate: "128k",
+              binary: ffmpegPath,
+            });
+          }
+
+          if (!ffmpeg || !ffmpeg.stdin || ffmpeg.stdin.destroyed) {
+            res.destroy();
+            throw new Error("FFmpeg input is not available");
           }
 
           sources.add(candidate.source);
           gotStream = true;
-
           log("INFO", "Connected to stream", {
             scheduleId: job.scheduleId,
             source: candidate.source,
@@ -604,7 +663,7 @@ async function finishRecording(job: ActiveJob, candidates: StreamCandidate[]) {
             bitrate: res.headers["icy-br"],
           });
 
-          await pumpInto(res, sink!, job);
+          await pumpInto(res, ffmpeg.stdin, job);
 
           log("WARN", "Stream ended before scheduled end; reconnecting", {
             scheduleId: job.scheduleId,
@@ -612,7 +671,6 @@ async function finishRecording(job: ActiveJob, candidates: StreamCandidate[]) {
           });
         } catch (error) {
           if (job.abort.signal.aborted) break capture;
-
           log("WARN", "Stream attempt failed", {
             scheduleId: job.scheduleId,
             source: candidate.source,
@@ -621,9 +679,8 @@ async function finishRecording(job: ActiveJob, candidates: StreamCandidate[]) {
         }
       }
 
-      if (!format) {
+      if (!inputFormat) {
         failedAttemptsBeforeStart++;
-        // Nothing ever connected: give up after a few full passes.
         if (failedAttemptsBeforeStart >= 3) {
           throw new Error("All stream sources failed to connect");
         }
@@ -634,22 +691,32 @@ async function finishRecording(job: ActiveJob, candidates: StreamCandidate[]) {
       }
     }
 
-    if (!sink || !upload || !uploadDone || !format) {
-      throw new Error("No audio was captured");
+    if (!sink || !upload || !uploadDone || !inputFormat || !ffmpeg || !ffmpegExited) {
+      throw new Error("No audio was captured or FFmpeg did not start");
     }
 
     if (job.bytes < MIN_RECORDING_BYTES) {
-      await upload.abort();
-      sink.destroy();
-      throw new Error(`Recording too small (${job.bytes} bytes)`);
+      throw new Error(`Recording too small (${job.bytes} input bytes)`);
     }
 
-    // Finish the upload (completes the multipart upload).
-    sink.end();
+    // Close FFmpeg input only after the scheduled recording is finished.
+    // FFmpeg flushes the final MP3 frames and closes stdout; stdout.pipe()
+    // then ends the B2 upload stream.
+    if (!ffmpeg.stdin.destroyed && !ffmpeg.stdin.writableEnded) {
+      ffmpeg.stdin.end();
+    }
+
+    const exit = await ffmpegExited;
+    if (exit.spawnError || exit.code !== 0) {
+      throw new Error(
+        `FFmpeg failed: ${exit.spawnError ?? `exit code ${String(exit.code)} (signal ${String(exit.signal)})`}. ` +
+          `${ffmpegStderr()}`,
+      );
+    }
+
     await uploadDone;
 
     const durationSeconds = Math.max(1, Math.round(job.connectedMs / 1000));
-
     const audioUrl = await getSignedUrl(
       b2,
       new GetObjectCommand({ Bucket: B2_BUCKET_NAME!, Key: storageKey }),
@@ -671,7 +738,6 @@ async function finishRecording(job: ActiveJob, candidates: StreamCandidate[]) {
       });
     } catch (error: unknown) {
       const mongoError = error as { code?: number };
-
       if (mongoError.code === 11000) {
         log("WARN", "Duplicate archive document skipped", {
           scheduleId: job.scheduleId,
@@ -683,32 +749,36 @@ async function finishRecording(job: ActiveJob, candidates: StreamCandidate[]) {
     }
 
     failureCooldowns.delete(job.key);
-
-    log("INFO", "Archive uploaded and saved", {
+    log("INFO", "MP3 archive uploaded and saved", {
       title: job.title,
       scheduleId: job.scheduleId,
       storageKey,
       sources: [...sources],
-      bytes: job.bytes,
+      inputBytes: job.bytes,
       durationSeconds,
       playbackUrlExpiresInSeconds: SIGNED_URL_SECONDS,
     });
   } catch (error) {
-    // Discard any half-finished multipart upload.
+    // Stop the transcoder before aborting the multipart upload.
+    try {
+      if (ffmpeg && !ffmpeg.killed) ffmpeg.kill("SIGKILL");
+    } catch {
+      // ignore process cleanup errors
+    }
     try {
       await upload?.abort();
     } catch {
-      // ignore
+      // ignore multipart cleanup errors
     }
     sink?.destroy();
 
     failureCooldowns.set(job.key, Date.now() + FAILURE_COOLDOWN_MS);
-
     log("ERROR", "Recording job failed", {
       title: job.title,
       scheduleId: job.scheduleId,
       retryInSeconds: FAILURE_COOLDOWN_MS / 1000,
       error: errMsg(error),
+      ffmpegStderr: ffmpegStderr(),
     });
   } finally {
     clearTimeout(stopTimer);
@@ -718,12 +788,10 @@ async function finishRecording(job: ActiveJob, candidates: StreamCandidate[]) {
 
 async function pollSchedules() {
   if (pollRunning || shuttingDown) return;
-
   pollRunning = true;
 
   try {
     const now = new Date();
-
     for (const [key, until] of failureCooldowns) {
       if (until < Date.now() - 24 * 60 * 60 * 1000) {
         failureCooldowns.delete(key);
@@ -744,14 +812,12 @@ async function pollSchedules() {
     for (const schedule of schedules) {
       try {
         const window = getScheduleWindow(schedule, now);
-
         if (!window) {
           if (WORKER_MODE === "check") {
             const timezone = schedule.timezone || "America/Toronto";
             const localNow = DateTime.fromJSDate(now, { zone: timezone });
             const localDay = localNow.toFormat("cccc");
             const days = scheduleDays(schedule);
-
             const showName = String(
               schedule.show?.showName ??
                 schedule.show?.shortTitle ??
@@ -774,12 +840,10 @@ async function pollSchedules() {
               });
             }
           }
-
           continue;
         }
 
         const candidates = await getStreamCandidates(schedule);
-
         if (WORKER_MODE === "check") {
           log(
             "INFO",
@@ -794,7 +858,6 @@ async function pollSchedules() {
               hasUsableStream: candidates.length > 0,
             },
           );
-
           continue;
         }
 
@@ -815,17 +878,13 @@ async function pollSchedules() {
 
 async function shutdown(signal: string) {
   if (shuttingDown) return;
-
   shuttingDown = true;
-
   if (pollTimer) clearInterval(pollTimer);
 
   log("WARN", `Received ${signal}; finalizing active recordings`, {
     activeJobs: activeJobs.size,
   });
 
-  // Aborting stops the capture; finishRecording() then completes the upload
-  // so the partial show is still archived instead of lost.
   const pending: Promise<void>[] = [];
   for (const job of activeJobs.values()) {
     job.abort.abort();
@@ -833,22 +892,27 @@ async function shutdown(signal: string) {
   }
 
   await Promise.race([Promise.allSettled(pending), sleep(SHUTDOWN_WAIT_MS)]);
-
   await mongoose.disconnect();
   b2.destroy();
   process.exit(0);
 }
 
 async function main() {
+  if (!ffmpegPath) {
+    throw new Error(
+      "ffmpeg-static binary is unavailable on this platform. Reinstall ffmpeg-static and check the deployment build logs.",
+    );
+  }
+
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
   await mongoose.connect(MONGODB_URI!);
-
   log("INFO", "Connected to MongoDB", {
     worker: WORKER_ID,
     pollIntervalMs: pollMs,
-    capture: "node-streams",
+    capture: "node-streams + ffmpeg-static",
+    conversion: "AAC/MP3/Ogg input to MP3 output",
     storage: "Backblaze B2 (streaming multipart upload)",
     bucket: B2_BUCKET_NAME,
     region: B2_REGION,
@@ -856,20 +920,15 @@ async function main() {
   });
 
   await pollSchedules();
-
   log("INFO", "Worker polling started", {
     mode: WORKER_MODE,
     pollIntervalMs: pollMs,
   });
-
-  pollTimer = setInterval(() => {
-    void pollSchedules();
-  }, pollMs);
+  pollTimer = setInterval(() => void pollSchedules(), pollMs);
 }
 
 main().catch(async (error) => {
   log("ERROR", "Worker failed to start", { error: errMsg(error) });
-
   await mongoose.disconnect().catch(() => undefined);
   b2.destroy();
   process.exit(1);
